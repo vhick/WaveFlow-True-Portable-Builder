@@ -1,0 +1,174 @@
+name: Build WaveFlow Portable ZIP and PAF (Auto Latest)
+'on':
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'latest or stable vX.Y.Z'
+        type: string
+        default: latest
+      installer_engine:
+        description: Installer engine
+        type: choice
+        options: [custom-nsis, official, both]
+        default: custom-nsis
+      package_revision:
+        description: 'Use a new revision (r1, r2, ...) for rebuilds'
+        type: string
+        default: r1
+      publish:
+        description: Publish packages to GitHub Releases
+        type: boolean
+        default: false
+      source_access_confirmed:
+        description: 'I will provide complete GPL Corresponding Source access when publishing'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 5 * * 1'
+permissions:
+  contents: read
+concurrency:
+  group: waveflow-autolatest-release
+  cancel-in-progress: false
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.select.outputs.tag }}
+      commit: ${{ steps.select.outputs.commit }}
+      engine: ${{ steps.select.outputs.engine }}
+      revision: ${{ steps.select.outputs.revision }}
+      release_tag: ${{ steps.select.outputs.release_tag }}
+      title: ${{ steps.select.outputs.title }}
+      build: ${{ steps.select.outputs.build }}
+      publish: ${{ steps.select.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Regression tests
+        run: python -m unittest discover -s tests -p test_waveflow_auto.py -v
+      - name: Resolve stable source and release identity
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version || 'latest' }}
+          REQUEST_ENGINE: ${{ github.event_name == 'workflow_dispatch' && inputs.installer_engine || vars.WAVEFLOW_SCHEDULED_ENGINE || 'custom-nsis' }}
+          REQUEST_REVISION: ${{ github.event_name == 'workflow_dispatch' && inputs.package_revision || vars.WAVEFLOW_SCHEDULED_REVISION || 'r1' }}
+          REQUEST_PUBLISH: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish) || (github.event_name == 'schedule' && vars.WAVEFLOW_SCHEDULED_PUBLISH == 'true') }}
+          SOURCE_ACCESS_CONFIRMED: ${{ (github.event_name == 'workflow_dispatch' && inputs.source_access_confirmed) || (github.event_name == 'schedule' && vars.WAVEFLOW_SOURCE_ACCESS_CONFIRMED == 'true') }}
+        run: python builder/waveflow_auto.py discover
+  package:
+    needs: discover
+    if: needs.discover.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    env:
+      WAVEFLOW_TAG: ${{ needs.discover.outputs.tag }}
+      WAVEFLOW_COMMIT: ${{ needs.discover.outputs.commit }}
+      WAVEFLOW_ENGINE: ${{ needs.discover.outputs.engine }}
+      WAVEFLOW_REVISION: ${{ needs.discover.outputs.revision }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check original patches
+        run: |
+          python tests/test_patch.py
+          if ($LASTEXITCODE -ne 0) { throw 'Original patch tests failed' }
+      - name: Check out exact upstream commit, apply guarded patches and read toolchain
+        id: prepare
+        run: python builder/waveflow_auto.py prepare
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.prepare.outputs.rust }}
+          targets: x86_64-pc-windows-msvc
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.prepare.outputs.bun }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+      - name: Build portable WaveFlow with upstream lockfiles
+        working-directory: _waveflow_upstream
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw 'Rust unavailable' }
+          bun --version
+          if ($LASTEXITCODE -ne 0) { throw 'Bun unavailable' }
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { throw 'CMake unavailable' }
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'Bun frozen install failed' }
+          cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 --no-deps | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo locked metadata failed' }
+          bun run tauri build --no-bundle --features sync_v2
+          if ($LASTEXITCODE -ne 0) { throw 'WaveFlow compilation failed' }
+          if (!(Test-Path -LiteralPath 'src-tauri/target/release/waveflow.exe')) { throw 'Expected executable missing' }
+          $want = $env:WAVEFLOW_TAG.Substring(1)
+          $have = (Get-Item -LiteralPath 'src-tauri/target/release/waveflow.exe').VersionInfo.ProductVersion
+          if ($have -ne $want -and $have -ne "$want.0") { throw "Compiled product version '$have' does not match '$want'" }
+      - name: Compile original native launcher with upstream icon
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item -LiteralPath '_waveflow_upstream/src-tauri/crates/app/icons/icon.ico' -Destination '_waveflow_work/launcher/icon.ico' -Force
+          Push-Location '_waveflow_work/launcher'
+          try {
+            & rc.exe /nologo /foicon.res icon.rc
+            if ($LASTEXITCODE -ne 0) { throw 'Icon resource build failed' }
+            & cl.exe /nologo /std:c++17 /EHsc /MT /O2 /W3 /utf-8 /DUNICODE /D_UNICODE /Fe:WaveFlowPortable.exe WaveFlowPortable.cpp icon.res /link /SUBSYSTEM:WINDOWS advapi32.lib user32.lib shell32.lib
+            if ($LASTEXITCODE -ne 0) { throw 'Launcher compilation failed' }
+          } finally { Pop-Location }
+      - name: Package portable ZIP and source documentation
+        run: python builder/waveflow_auto.py package
+      - name: Build requested PAF installers
+        id: paf
+        uses: vhick/Portable-Package-Builder@v1.1.1
+        with:
+          source-dir: _waveflow_work/dist/WaveFlowPortable
+          output-dir: _waveflow_dist
+          engine: ${{ needs.discover.outputs.engine }}
+          running-exe: 'App\WaveFlow.exe'
+          package-revision: ${{ needs.discover.outputs.revision }}
+          timeout-seconds: '3600'
+      - name: Validate exact package set and installer hashes
+        env:
+          PACKAGE_APP_ID: ${{ steps.paf.outputs.app-id }}
+          PACKAGE_APP_VERSION: ${{ steps.paf.outputs.app-version }}
+          CUSTOM_FILE: ${{ steps.paf.outputs.custom-installer-file }}
+          CUSTOM_SHA: ${{ steps.paf.outputs.custom-installer-sha256 }}
+          OFFICIAL_FILE: ${{ steps.paf.outputs.official-installer-file }}
+          OFFICIAL_SHA: ${{ steps.paf.outputs.official-installer-sha256 }}
+        run: python builder/waveflow_auto.py verify
+      - name: Refuse newly conflicting release or tag
+        if: needs.discover.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python builder/waveflow_auto.py prepublish
+      - name: Publish validated ZIP and PAF packages
+        if: needs.discover.outputs.publish == 'true'
+        uses: vhick/portable-release-publisher@v1.1.1
+        with:
+          files: |
+            _waveflow_dist/*.zip
+            _waveflow_dist/*.paf.exe
+          tag: ${{ needs.discover.outputs.release_tag }}
+          release-title: ${{ needs.discover.outputs.title }}
+          prune: 'false'
+          dry-run: 'false'
+      - name: Validation only
+        if: needs.discover.outputs.publish != 'true'
+        run: Write-Host 'Validation complete. No downloadable artifact or release uploaded.'
